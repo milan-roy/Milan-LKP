@@ -1,0 +1,567 @@
+
+
+\documentclass[12pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{pgfplotstable}
+\usepackage{tikz}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{makecell}
+\usepackage{float}
+\setlength{\parskip}{0.5em}
+\definecolor{ordered}{RGB}{31,119,180}
+\definecolor{journal}{RGB}{255,127,14}
+\definecolor{writeback}{RGB}{44,160,44}
+\definecolor{nojournal}{RGB}{214,39,40}
+\definecolor{milestonegreen}{RGB}{34,139,34}
+\definecolor{milestoneorange}{RGB}{255,140,0}
+
+\begin{document}
+
+\begin{titlepage}
+    \centering
+
+    \vspace*{1.5cm}
+
+    {\Large \textbf{Indian Institute of Technology Kanpur}}\\[0.6em]
+    {\normalsize Department of Computer Science and Engineering}
+
+    \vspace{2.5cm}
+
+    {\large \textbf{CS614: Linux Kernel Programming}}\\[0.6em]
+    {\normalsize \textit{Progress Report}}
+
+    \vspace{2.5cm}
+
+    {\LARGE \textbf{Analysis, Benchmarking, and Optimization of}}\\[0.4em]
+    {\LARGE \textbf{JBD2 Journaling}}
+
+    \vspace{3cm}
+
+    {\large \textbf{Team Members}}\\[0.8em]
+    \begin{tabular}{ll}
+        \toprule
+        \textbf{Name} & \textbf{Roll Number} \\
+        \midrule
+        Milan Roy        & 241110042 \\
+        Sahil Basia      & 241110061 \\
+        Shrey Sharma     & 251110068 \\
+        Suyamoon Pathak  & 241110091 \\
+        \bottomrule
+    \end{tabular}
+
+    \vfill
+
+    {\normalsize March 2026}
+
+    \vspace{1cm}
+
+\end{titlepage}
+
+\thispagestyle{fancy}
+\tableofcontents
+\newpage
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Introduction}
+
+Modern filesystems must guarantee consistency in the face of unexpected system crashes
+or power failures. Without such guarantees, an interrupted write sequence can leave the
+filesystem in a partially updated state, corrupting metadata structures such as inodes,
+directory entries, and block allocation bitmaps. Recovery from such corruption is
+expensive, often requiring a full filesystem check (\texttt{fsck}), and may result in
+permanent data loss.
+
+To address this, ext4 --- the default filesystem on most Linux distributions --- employs
+a journaling layer called \textbf{JBD2} (Journaling Block Device 2). Rather than writing
+updates directly to their final on-disk locations, JBD2 first records changes atomically
+to a dedicated circular log called the \textit{journal}. On crash recovery, the kernel
+replays any committed but not yet checkpointed transactions from the journal, restoring
+the filesystem to a consistent state without a full scan. 
+
+JBD2 organises writes into \textit{transactions}: a group of modifications that are
+committed atomically. Each transaction passes through a well-defined pipeline ---
+accumulating updates, locking for commit, writing descriptor and data blocks to the
+journal, issuing a commit block, and finally checkpointing dirty blocks to their home
+locations. Crucially, a transaction is not considered durable until a commit block is
+flushed to stable storage, enforcing the write-ahead property.
+
+Ext4 exposes three journaling modes, each offering a different trade-off between
+consistency and performance:
+
+\begin{itemize}
+    \item \textbf{Journal mode}: Both file data and metadata are written to the journal
+    before being committed to their final locations. This provides the strongest
+    consistency guarantees --- even file data is recoverable after a crash --- but incurs
+    the highest overhead due to the double-write of all data blocks.
+
+    \item \textbf{Ordered mode} (default): Only metadata is journaled. However, ext4
+    enforces a strict ordering constraint: data blocks must be flushed to their final
+    locations \emph{before} the corresponding metadata transaction is committed to the
+    journal. This prevents stale data from being exposed after a crash, while avoiding
+    the cost of journalling data blocks directly.
+
+    \item \textbf{Writeback mode}: Only metadata is journaled, with no ordering
+    constraint between data and metadata writes. This mode offers the best write
+    throughput but the weakest consistency guarantee: after a crash, a committed metadata
+    update may point to a data block that was never fully written, potentially exposing
+    stale or garbage data.
+\end{itemize}
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\section{Workload Benchmarking}
+\subsection{Sync-Heavy Small Writes Workload}
+\subsubsection{Workload Description}
+This workload emulates the write-ahead logging (WAL) pattern typical of database systems,
+where each log record must be made durable before the next write can proceed. Using
+\texttt{fio}, a single thread writes a total of 100\,MB to a file in fixed-size blocks
+of 4, 8, 16, 32, or 64\,KB. An \texttt{fsync} is issued after every block write,
+forcing a JBD2 transaction commit to complete before the subsequent write begins. The
+benchmark is executed across all three ext4 journaling modes ---
+\texttt{ordered}, \texttt{journal}, and \texttt{writeback} --- together with a
+\texttt{nojournal} baseline, enabling a controlled comparison of journaling overhead and
+write amplification across block sizes. Each configuration is repeated ten times and the
+results are averaged to mitigate measurement variability.
+
+\begin{table}[H]
+\centering
+\caption{Throughput, Latency, and I/O Breakdown across Journaling Modes and Block Sizes}
+\label{tab:throughput}
+\renewcommand{\arraystretch}{1.1}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrr}
+\toprule
+\textbf{Mode} & \textbf{BS}
+  & \textbf{IOPS}
+  & \textbf{BW (MB/s)}
+  & \textbf{Runtime (s)}
+  & \textbf{Avg lat.\ (ms)}
+  & \textbf{write() (µs)}
+  & \textbf{fsync() (µs)}
+  & \textbf{fsync \%} \\
+\midrule
+\multirow{5}{*}{ordered}
+  & 4K  & $185 \pm 4$   & $0.72 \pm 0.01$ & $138.05 \pm 2.70$  & $5.39 \pm 0.11$ & $20 \pm 0$ & $5369 \pm 105$ & 99.6\% \\
+  & 8K  & $180 \pm 5$   & $1.40 \pm 0.04$ & $71.24  \pm 2.20$  & $5.56 \pm 0.17$ & $22 \pm 0$ & $5541 \pm 172$ & 99.6\% \\
+  & 16K & $174 \pm 4$   & $2.71 \pm 0.06$ & $36.85  \pm 0.83$  & $5.76 \pm 0.13$ & $25 \pm 0$ & $5731 \pm 130$ & 99.6\% \\
+  & 32K & $173 \pm 2$   & $5.39 \pm 0.06$ & $18.55  \pm 0.19$  & $5.80 \pm 0.06$ & $28 \pm 0$ & $5767 \pm 61$  & 99.5\% \\
+  & 64K & $170 \pm 3$   & $10.62\pm 0.21$ & $9.41   \pm 0.19$  & $5.89 \pm 0.12$ & $39 \pm 0$ & $5845 \pm 119$ & 99.3\% \\
+\midrule
+\multirow{5}{*}{journal}
+  & 4K  & $179 \pm 3$   & $0.70 \pm 0.01$ & $142.78 \pm 2.63$  & $5.57 \pm 0.10$ & $23 \pm 0$ & $5551 \pm 103$ & 99.6\% \\
+  & 8K  & $169 \pm 2$   & $1.32 \pm 0.01$ & $75.63  \pm 0.71$  & $5.91 \pm 0.06$ & $26 \pm 0$ & $5880 \pm 55$  & 99.6\% \\
+  & 16K & $166 \pm 3$   & $2.59 \pm 0.04$ & $38.65  \pm 0.60$  & $6.04 \pm 0.09$ & $31 \pm 0$ & $6006 \pm 93$  & 99.5\% \\
+  & 32K & $165 \pm 3$   & $5.17 \pm 0.11$ & $19.36  \pm 0.41$  & $6.05 \pm 0.13$ & $40 \pm 0$ & $6007 \pm 129$ & 99.3\% \\
+  & 64K & $154 \pm 7$   & $9.62 \pm 0.47$ & $10.41  \pm 0.51$  & $6.51 \pm 0.32$ & $59 \pm 1$ & $6447 \pm 320$ & 99.1\% \\
+\midrule
+\multirow{5}{*}{writeback}
+  & 4K  & $185 \pm 2$   & $0.72 \pm 0.01$ & $138.21 \pm 1.33$  & $5.40 \pm 0.05$ & $20 \pm 0$ & $5376 \pm 52$  & 99.6\% \\
+  & 8K  & $181 \pm 1$   & $1.41 \pm 0.01$ & $70.88  \pm 0.27$  & $5.53 \pm 0.02$ & $22 \pm 0$ & $5513 \pm 21$  & 99.6\% \\
+  & 16K & $170 \pm 1$   & $2.66 \pm 0.02$ & $37.58  \pm 0.28$  & $5.87 \pm 0.04$ & $25 \pm 0$ & $5844 \pm 44$  & 99.6\% \\
+  & 32K & $160 \pm 7$   & $5.00 \pm 0.22$ & $20.05  \pm 0.88$  & $6.26 \pm 0.27$ & $29 \pm 0$ & $6234 \pm 275$ & 99.5\% \\
+  & 64K & $159 \pm 6$   & $9.93 \pm 0.40$ & $10.08  \pm 0.43$  & $6.30 \pm 0.27$ & $40 \pm 1$ & $6262 \pm 268$ & 99.4\% \\
+\midrule
+\multirow{5}{*}{nojournal}
+  & 4K  & $381 \pm 3$   & $1.49 \pm 0.01$ & $67.17  \pm 0.56$  & $2.62 \pm 0.02$ & $15 \pm 0$ & $2604 \pm 22$  & 99.4\% \\
+  & 8K  & $362 \pm 5$   & $2.83 \pm 0.04$ & $35.38  \pm 0.50$  & $2.76 \pm 0.04$ & $17 \pm 0$ & $2743 \pm 39$  & 99.4\% \\
+  & 16K & $296 \pm 5$   & $4.62 \pm 0.08$ & $21.63  \pm 0.37$  & $3.38 \pm 0.06$ & $20 \pm 0$ & $3356 \pm 59$  & 99.4\% \\
+  & 32K & $307 \pm 8$   & $9.60 \pm 0.26$ & $10.43  \pm 0.28$  & $3.26 \pm 0.09$ & $24 \pm 0$ & $3230 \pm 86$  & 99.3\% \\
+  & 64K & $269 \pm 13$  & $16.82\pm 0.79$ & $5.95   \pm 0.29$  & $3.72 \pm 0.18$ & $34 \pm 0$ & $3684 \pm 181$ & 99.1\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+\subsubsection{Throughput and Latency}
+Prior to benchmarking, we expected \texttt{ordered} mode to exhibit slightly lower IOPS
+than \texttt{writeback} mode, owing to the additional ordering constraint that data
+blocks must be flushed before their corresponding metadata is committed. We further
+expected \texttt{journal} mode to incur substantially lower IOPS than either of the
+other two modes, given the overhead of journalling file data in addition to metadata.
+Table~\ref{tab:throughput} shows neither expectation to be borne out: IOPS across all
+three journalling modes are remarkably similar, while \texttt{nojournal} achieves
+roughly twice the IOPS of any journalled mode.
+
+The near-equivalence among the three journalling modes stems from the fact that all
+three must pass through the same commit pipeline on every \texttt{fsync}:
+an NVMe cache flush to persist data and journal log blocks to their on-disk locations,
+followed by a direct write of the commit block to stable storage. The additional data
+written into the journal by \texttt{journal} mode contributes only a marginal cost at
+smaller block sizes, insufficient to produce a measurable IOPS gap. \texttt{nojournal}
+mode, by contrast, requires only the first of these two costs --- a single NVMe cache
+flush --- and writes no journal entries whatsoever, halving the per-\texttt{fsync}
+barrier count and eliminating the journal write amplification entirely. This explains
+why \texttt{nojournal} achieves approximately twice the IOPS of the journalled modes,
+particularly at smaller block sizes. As block size increases, the IOPS of all modes
+decline modestly, reflecting the growing per-operation data transfer cost beginning to
+contribute alongside the fixed overhead.
+
+Although per-I/O latency and IOPS remain roughly constant across block sizes for a
+given mode, the total benchmark time roughly halves each time the block size doubles.
+Doubling the block size doubles the data written per fsync call, so the total number
+of fsync calls needed is halved. Since the per-fsync cost might be dominated by the
+fixed NVMe flush latency, total time falls in proportion. Notably, total time is consistent
+across all journaling modes at a given block size, including journal mode, for the same
+reason: the additional data journaled by journal mode does not meaningfully increase
+the flush cost.
+\subsubsection{Impact of fsync}
+As seen in Table~\ref{tab:throughput}, the \texttt{write()} syscall contributes at most
+0.9\% of the total per-I/O latency across all modes and block sizes, since it only copies
+data into the page cache and returns immediately. The \texttt{write()} latency does
+increase slightly with block size, most visibly in \texttt{journal} mode, but does
+not double when the block size doubles, implying a fixed component.
+
+The \texttt{fsync()} latency, on the other hand, is two orders of magnitude higher and
+is where the cost of the JBD2 commit pipeline and the NVMe cache flush is hidden.
+\texttt{fsync()} similarly does not double with block size, reflecting the large fixed
+component of NVMe flush latency that is independent of the amount of data being flushed, atleast in lower block sizes.
+The result is that \texttt{fsync()} dominates total per-I/O latency in every
+configuration, conclusively establishing that the bottleneck is the mandatory durability
+guarantee that \texttt{fsync()} enforces, not data movement into the page cache.
+
+
+
+\subsubsection{Physical Bytes and Write Amplification}
+
+
+\begin{table}[H]
+\centering
+\caption{Write Amplification, Per-Transaction Workload, and JBD2 Commit Pipeline across Journaling Modes and Block Sizes}
+\label{tab:waf_txn}
+\renewcommand{\arraystretch}{1.1}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrrrr}
+\toprule
+\textbf{Mode} & \textbf{BS}
+  & \thead{\textbf{Physical}\\\textbf{(MB)}}
+  & \thead{\textbf{Extra}\\\textbf{Bytes (MB)}}
+  & \textbf{WAF}
+  & \thead{\textbf{Total}\\\textbf{txns}}
+  & \thead{\textbf{Blocks}\\\textbf{logged/txn}}
+  & \thead{\textbf{Avg}\\\textbf{Logging}\\\textbf{(ms)}}
+  & \thead{\textbf{Avg E2E}\\\textbf{commit}\\\textbf{(ms)}}
+  & \thead{\textbf{JBD2}\\\textbf{commit \%}} \\
+\midrule
+\multirow{5}{*}{ordered}
+  & 4K  & $400.92 \pm 1.79$ & $300.92 \pm 1.79$ & $2.0065 \pm 0.0090$ & $25600 \pm 1$ & $3.0 \pm 0.0$ & $5.268 \pm 0.102$ & $5.272 \pm 0.102$ & $97.8 \pm 1.9$\% \\
+  & 8K  & $250.08 \pm 0.01$ & $150.08 \pm 0.01$ & $1.6670 \pm 0.0001$ & $12801 \pm 1$ & $3.0 \pm 0.0$ & $5.437 \pm 0.172$ & $5.441 \pm 0.172$ & $97.8 \pm 3.1$\% \\
+  & 16K & $175.06 \pm 0.01$ & $ 75.06 \pm 0.01$ & $1.4002 \pm 0.0000$ & $ 6401 \pm 0$ & $3.0 \pm 0.0$ & $5.621 \pm 0.129$ & $5.625 \pm 0.129$ & $97.7 \pm 2.2$\% \\
+  & 32K & $137.56 \pm 0.00$ & $ 37.56 \pm 0.00$ & $1.2225 \pm 0.0000$ & $ 3201 \pm 0$ & $3.0 \pm 0.0$ & $5.651 \pm 0.065$ & $5.655 \pm 0.065$ & $97.6 \pm 1.1$\% \\
+  & 64K & $118.81 \pm 0.00$ & $  18.81 \pm 0.00$ & $1.1180 \pm 0.0000$ & $ 1601 \pm 0$ & $3.0 \pm 0.0$ & $5.718 \pm 0.119$ & $5.722 \pm 0.119$ & $97.3 \pm 2.0$\% \\
+\midrule
+\multirow{5}{*}{journal}
+  & 4K  & $500.14 \pm 0.00$ & $400.14 \pm 0.00$ & $2.5031 \pm 0.0008$ & $25600 \pm 0$ & $ 4.0 \pm 0.0$ & $5.460 \pm 0.100$ & $5.467 \pm 0.100$ & $98.0 \pm 1.8$\% \\
+  & 8K  & $350.10 \pm 0.00$ & $250.10 \pm 0.00$ & $2.3336 \pm 0.0001$ & $12800 \pm 0$ & $ 5.0 \pm 0.0$ & $5.778 \pm 0.051$ & $5.785 \pm 0.051$ & $97.9 \pm 0.9$\% \\
+  & 16K & $275.07 \pm 0.00$ & $175.07 \pm 0.00$ & $2.2001 \pm 0.0000$ & $ 6400 \pm 0$ & $ 7.0 \pm 0.0$ & $5.896 \pm 0.093$ & $5.903 \pm 0.093$ & $97.7 \pm 1.5$\% \\
+  & 32K & $237.54 \pm 0.00$ & $137.54 \pm 0.00$ & $2.1111 \pm 0.0000$ & $ 3200 \pm 0$ & $11.0 \pm 0.0$ & $5.889 \pm 0.130$ & $5.897 \pm 0.130$ & $97.5 \pm 2.1$\% \\
+  & 64K & $218.76 \pm 0.00$ & $118.76 \pm 0.00$ & $2.0584 \pm 0.0000$ & $ 1600 \pm 0$ & $19.0 \pm 0.0$ & $6.315 \pm 0.318$ & $6.323 \pm 0.318$ & $97.2 \pm 4.9$\% \\
+\midrule
+\multirow{5}{*}{writeback}
+  & 4K  & $400.11 \pm 0.01$ & $300.11 \pm 0.01$ & $2.0024 \pm 0.0006$ & $25600 \pm 0$ & $3.0 \pm 0.0$ & $5.275 \pm 0.051$ & $5.279 \pm 0.051$ & $97.8 \pm 1.0$\% \\
+  & 8K  & $250.09 \pm 0.00$ & $150.09 \pm 0.00$ & $1.6670 \pm 0.0001$ & $12801 \pm 0$ & $3.0 \pm 0.0$ & $5.406 \pm 0.023$ & $5.410 \pm 0.023$ & $97.7 \pm 0.4$\% \\
+  & 16K & $175.06 \pm 0.01$ & $ 75.06 \pm 0.01$ & $1.4002 \pm 0.0001$ & $ 6401 \pm 1$ & $3.0 \pm 0.0$ & $5.731 \pm 0.044$ & $5.735 \pm 0.044$ & $97.7 \pm 0.8$\% \\
+  & 32K & $137.56 \pm 0.00$ & $ 37.56 \pm 0.00$ & $1.2225 \pm 0.0000$ & $ 3201 \pm 0$ & $3.0 \pm 0.0$ & $6.112 \pm 0.272$ & $6.116 \pm 0.272$ & $97.7 \pm 4.3$\% \\
+  & 64K & $118.81 \pm 0.00$ & $  18.81 \pm 0.00$ & $1.1180 \pm 0.0000$ & $ 1601 \pm 0$ & $3.0 \pm 0.0$ & $6.130 \pm 0.265$ & $6.135 \pm 0.265$ & $97.4 \pm 4.2$\% \\
+\midrule
+\multirow{5}{*}{nojournal}
+  & 4K  & $199.81 \pm 0.06$ & $ 99.81 \pm 0.06$ & $1.0000 \pm 0.0004$ & --- & --- & --- & --- & --- \\
+  & 8K  & $150.02 \pm 0.01$ & $ 50.02 \pm 0.01$ & $1.0000 \pm 0.0001$ & --- & --- & --- & --- & --- \\
+  & 16K & $125.02 \pm 0.00$ & $ 25.02 \pm 0.00$ & $1.0000 \pm 0.0000$ & --- & --- & --- & --- & --- \\
+  & 32K & $112.52 \pm 0.00$ & $ 12.52 \pm 0.00$ & $1.0000 \pm 0.0000$ & --- & --- & --- & --- & --- \\
+  & 64K & $106.27 \pm 0.00$ & $  6.27 \pm 0.00$ & $1.0000 \pm 0.0000$ & --- & --- & --- & --- & --- \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+The Physical and Extra Bytes columns in Table~\ref{tab:waf_txn} capture the disk-write
+overhead beyond the 100\,MB logical payload, as measured by \texttt{blktrace}. An
+important detail when interpreting these values is that disk writes are granular to
+4\,KB: even a few bytes of metadata require a full 4\,KB block, which inflates the
+observed overhead.
+
+Across all modes, extra bytes halve as block size doubles, since the transaction count
+halves proportionally and each transaction carries a fixed metadata footprint. In
+\texttt{journal} mode this halving is masked by an additional ${\approx}100$\,MB term, the data blocks being double-written into the journal, but removing this constant
+reveals the same underlying pattern.
+
+For \texttt{ordered} and \texttt{writeback} modes, which log exactly 3 blocks per
+transaction (one descriptor, one metadata, and one commit block), the extra bytes can be
+verified analytically:
+\begin{equation}
+    3 \times 25{,}600 \text{ transactions} \times 4\,\text{KB} \approx 300\,\text{MB}
+\end{equation}
+This matches the observed value at 4\,KB, and the same halving applies at larger block
+sizes. An analogous calculation for \texttt{journal} mode must additionally account for
+the data blocks logged per transaction, which scale linearly with block size.
+
+WAF (Table~\ref{tab:waf_txn}) quantifies how many times more data is written relative to
+the \texttt{nojournal} baseline. For \texttt{ordered} and \texttt{writeback}, WAF
+decreases from $2.00\times$ at 4\,KB to $1.12\times$ at 64\,KB, as the fixed 3-block
+journal overhead is diluted by the growing data payload. \texttt{journal} mode converges
+far more slowly, from $2.50\times$ to $2.06\times$, because its data-journaling
+cost grows with block size and cannot be diluted in the same way.
+
+
+
+\subsubsection{JBD2 Commit Percentage of Benchmark Time}
+As shown in Table~\ref{tab:waf_txn}, the average logging time, the time spent writing
+the journal transaction to the NVMe device, accounts for virtually all of the
+end-to-end commit time across every configuration. JBD2 commit activity consequently dominates total benchmark
+wall-clock time, a direct consequence of the \texttt{fsync}-after-every-write pattern
+that chains each write to the completion of the preceding commit. With the application
+spending virtually all of its time blocked on a synchronous I/O operation, there is no
+opportunity for any form of parallelism or batching.
+
+\subsubsection{Conclusion}
+
+
+
+\subsection{Sequential Write Workload}
+
+\subsubsection{Workload Description}
+
+This workload measures the raw sequential write performance of each ext4 journaling
+mode without the durability constraint of a per-write \texttt{fsync}, emulating the
+log writing behaviour common in database and application logging scenarios.
+\texttt{fio} is configured as a single-threaded workload writing a total of 10\,GB of
+data to a file in fixed-size blocks of 128\,KB, 256\,KB, 512\,KB, and 1\,MB. Unlike
+the sync-heavy WAL workload, no \texttt{fsync} is issued between writes, allowing the
+kernel to freely batch dirty pages and pipeline writes to disk. JBD2 commits are
+therefore not driven by the application but are instead triggered by the kernel's
+background commit timer, which wakes every 5\,seconds to lock the current running
+transaction and flush it to disk. The benchmark is run across all three ext4 journaling
+modes: \texttt{ordered}, \texttt{journal}, \texttt{writeback}, and
+\texttt{nojournal}, to isolate the cost of each mode's journaling policy under
+conditions where the kernel is free to amortise overhead across large batches of writes. Each configuration is repeated five times and the
+results are averaged to mitigate measurement variability.
+
+\subsubsection{Throughput and Latency}
+\begin{table}[H]
+\centering
+\caption{Throughput, Latency, and I/O Breakdown across Journaling Modes and Block Sizes (Sequential Write)}
+\label{tab:seq_throughput}
+\renewcommand{\arraystretch}{1.1}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrr}
+\toprule
+\textbf{Mode} & \textbf{BS}
+  & \textbf{IOPS}
+  & \textbf{BW (MB/s)}
+  & \textbf{Runtime (s)}
+  & \textbf{Avg (ms)}
+  & \textbf{write() (µs)} \\
+\midrule
+\multirow{4}{*}{ordered}
+  & 128K & $1580 \pm 772$  & $197.54 \pm 96.47$ & $65.35  \pm 42.10$ & $0.80 \pm 0.51$ & $796  \pm 514$ \\
+  & 256K & $693  \pm 160$  & $173.17 \pm 40.01$ & $61.14  \pm 13.11$ & $1.49 \pm 0.32$ & $1488 \pm 319$ \\
+  & 512K & $491  \pm 81$   & $245.67 \pm 40.48$ & $42.49  \pm  7.41$ & $2.07 \pm 0.36$ & $2066 \pm 361$ \\
+  & 1M   & $101  \pm 22$   & $100.94 \pm 22.16$ & $105.32 \pm 26.46$ & $10.28\pm 2.58$ & $10251\pm 2584$ \\
+\midrule
+\multirow{4}{*}{journal}
+  & 128K & $290  \pm 7$    & $36.22  \pm  0.93$ & $282.83 \pm  7.26$ & $3.45 \pm 0.09$ & $3451 \pm 89$  \\
+  & 256K & $147  \pm 4$    & $36.86  \pm  0.92$ & $277.89 \pm  7.04$ & $6.78 \pm 0.17$ & $6781 \pm 172$ \\
+  & 512K & $74   \pm 4$    & $37.17  \pm  2.12$ & $276.08 \pm 16.28$ & $13.48\pm 0.80$ & $13473\pm 796$ \\
+  & 1M   & $28   \pm 0$    & $27.96  \pm  0.20$ & $366.30 \pm  2.69$ & $35.77\pm 0.26$ & $35750\pm 262$ \\
+\midrule
+\multirow{4}{*}{writeback}
+  & 128K & $993  \pm 44$   & $124.15 \pm  5.55$ & $82.59  \pm  3.61$ & $1.01 \pm 0.04$ & $1006 \pm 44$  \\
+  & 256K & $520  \pm 8$    & $130.03 \pm  1.92$ & $78.76  \pm  1.15$ & $1.92 \pm 0.03$ & $1919 \pm 28$  \\
+  & 512K & $270  \pm 21$   & $134.80 \pm 10.46$ & $76.26  \pm  5.78$ & $3.72 \pm 0.28$ & $3712 \pm 284$ \\
+  & 1M   & $82   \pm 1$    & $81.73  \pm  0.93$ & $125.30 \pm  1.42$ & $12.23\pm 0.14$ & $12201\pm 139$ \\
+\midrule
+\multirow{4}{*}{nojournal}
+  & 128K & $1362 \pm 529$  & $170.24 \pm 66.07$ & $67.92  \pm 30.58$ & $0.83 \pm 0.37$ & $826  \pm 373$ \\
+  & 256K & $714  \pm 67$   & $178.47 \pm 16.69$ & $57.72  \pm  5.60$ & $1.41 \pm 0.14$ & $1405 \pm 137$ \\
+  & 512K & $413  \pm 106$  & $206.60 \pm 52.97$ & $51.59  \pm 11.93$ & $2.52 \pm 0.58$ & $2508 \pm 582$ \\
+  & 1M   & $96   \pm 2$    & $95.77  \pm  2.10$ & $106.95 \pm  2.33$ & $10.44\pm 0.23$ & $10407\pm 232$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+The most striking feature of Table~\ref{tab:seq_throughput} is the sharp and persistent
+divergence between \texttt{journal} mode and the remaining three modes across all block
+sizes. Without a per-write \texttt{fsync} serialising every commit, the kernel is free
+to batch dirty pages and commit journal transactions in the background in a non-blocking
+manner, both the writeback of dirty pages from the page cache to disk and the
+committing of journal transactions proceed in parallel with the benchmarked workload.
+Since no explicit flush command is issued to the NVMe device, the NVMe cache flush cost
+is also absorbed in parallel. This removes the dominant bottleneck of the sync-heavy
+workload and exposes the true cost of each mode's journaling policy.
+
+
+A notable contrast with the sync-heavy workload is that the total benchmark time in
+Table~\ref{tab:seq_throughput} is largely independent of block size for
+\texttt{ordered}, \texttt{writeback}, and \texttt{nojournal}. In the
+sync-heavy workload, total time halved with each doubling of block size because each
+\texttt{fsync} incurred a fixed NVMe flush cost and larger blocks reduced the number of
+\texttt{fsync} calls required. Here, with no per-write \texttt{fsync}, the NVMe flush
+cost is no longer on the critical path: the workload, page cache writeback, and journal
+commit all proceed concurrently, keeping the NVMe device busy regardless of block size.
+This parallelism also explains why the IOPS, bandwidth, and \texttt{write()} latency of
+\texttt{ordered} and \texttt{writeback} remain close to the \texttt{nojournal} baseline
+, the journaling overhead of these modes is absorbed in the background and does not
+delay the application thread.
+
+\subsubsection{Write Amplification and Commit Behaviour}
+
+
+\begin{table}[H]
+\centering
+\caption{Write Amplification and JBD2 Commit Behaviour across Journaling Modes and Block Sizes (Sequential Write)}
+\label{tab:seq_waf}
+\renewcommand{\arraystretch}{1.1}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrr}
+\toprule
+\textbf{Mode} & \textbf{BS}
+  & \thead{\textbf{Physical}\\\textbf{(MB)}}
+  & \textbf{WAF}
+  & \thead{\textbf{Total}\\\textbf{Commits}}
+  & \thead{\textbf{Total}\\\textbf{Time (s)}}
+  & \thead{\textbf{Commit}\\\textbf{interval (s)}} \\
+\midrule
+\multirow{4}{*}{ordered}
+  & 128K & $10240.94 \pm 0.13$ & $1.0000 \pm 0.0000$ & $16 \pm 8$  & $65.35  \pm 42.10$ & $4.084 \pm 3.331$ \\
+  & 256K & $10240.92 \pm 0.03$ & $1.0000 \pm 0.0000$ & $14 \pm 2$  & $61.14  \pm 13.11$ & $4.367 \pm 1.125$ \\
+  & 512K & $10240.87 \pm 0.02$ & $1.0000 \pm 0.0000$ & $11 \pm 1$  & $42.49  \pm  7.41$ & $3.863 \pm 0.760$ \\
+  & 1M   & $10241.04 \pm 0.08$ & $1.0000 \pm 0.0000$ & $22 \pm 5$  & $105.32 \pm 26.46$ & $4.787 \pm 1.622$ \\
+\midrule
+\multirow{4}{*}{journal}
+  & 128K & $20522.52 \pm 1.22$ & $2.0040 \pm 0.0001$ & $622 \pm 42$ & $282.83 \pm  7.26$ & $0.455 \pm 0.033$ \\
+  & 256K & $20523.58 \pm 0.94$ & $2.0041 \pm 0.0001$ & $646 \pm 0$  & $277.89 \pm  7.04$ & $0.430 \pm 0.011$ \\
+  & 512K & $20522.95 \pm 0.63$ & $2.0041 \pm 0.0001$ & $646 \pm 0$  & $276.08 \pm 16.28$ & $0.427 \pm 0.025$ \\
+  & 1M   & $20523.61 \pm 0.26$ & $2.0041 \pm 0.0001$ & $646 \pm 0$  & $366.30 \pm  2.69$ & $0.567 \pm 0.004$ \\
+\midrule
+\multirow{4}{*}{writeback}
+  & 128K & $10240.99 \pm 0.02$ & $1.0000 \pm 0.0000$ & $18 \pm 2$  & $82.59  \pm  3.61$ & $4.588 \pm 0.548$ \\
+  & 256K & $10240.98 \pm 0.01$ & $1.0000 \pm 0.0000$ & $18 \pm 1$  & $78.76  \pm  1.15$ & $4.376 \pm 0.251$ \\
+  & 512K & $10240.97 \pm 0.01$ & $1.0000 \pm 0.0000$ & $18 \pm 1$  & $76.26  \pm  5.78$ & $4.237 \pm 0.398$ \\
+  & 1M   & $10241.10 \pm 0.02$ & $1.0000 \pm 0.0000$ & $26 \pm 1$  & $125.30 \pm  1.42$ & $4.819 \pm 0.193$ \\
+\midrule
+\multirow{4}{*}{nojournal}
+  & 128K & $10240.56 \pm 0.08$ & $1.0000 \pm 0.0000$ & --- & $67.92  \pm 30.58$ & --- \\
+  & 256K & $10240.58 \pm 0.01$ & $1.0000 \pm 0.0000$ & --- & $57.72  \pm  5.60$ & --- \\
+  & 512K & $10240.59 \pm 0.05$ & $1.0000 \pm 0.0000$ & --- & $51.59  \pm 11.93$ & --- \\
+  & 1M   & $10240.70 \pm 0.24$ & $1.0000 \pm 0.0000$ & --- & $106.95 \pm  2.33$ & --- \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+Table~\ref{tab:seq_waf} consolidates the physical write volume, WAF, and commit
+behaviour for each mode. Unlike the sync-heavy workload, where physical bytes written
+decreased as block size doubled due to reduced per-transaction overhead, here the
+physical byte count is essentially constant across all block sizes within each mode.
+\texttt{ordered}, \texttt{writeback}, and \texttt{nojournal} each produce approximately
+10.240\,GB of physical writes, while \texttt{journal} mode consistently
+
+produces around 20.522\,GB. This block-size independence arises because JBD2 commits
+are driven by the background timer rather than by per-write \texttt{fsync} calls,
+leaving the physical write volume determined entirely by the data volume and the mode's
+journaling policy rather than by write granularity.
+
+The WAF results reflect this directly. \texttt{ordered} and \texttt{writeback} achieve
+a WAF of effectively $1.0000\times$ across all block sizes, identical to
+\texttt{nojournal}. With the background timer batching thousands of writes per
+transaction; only 14--28 total commits are issued across the entire 10\,GB run,
+the fixed per-transaction overhead of descriptor, metadata, and commit blocks is
+amortised to negligible levels. This contrasts sharply with the sync-heavy workload,
+where \texttt{ordered} mode carried a WAF of $2.00\times$ at 4\,KB because every write
+forced its own individual commit. \texttt{journal} mode, by contrast, maintains a WAF
+of exactly $2.004\times$ across every block size with no variation. Because every data
+block must be written into the journal in addition to its final disk location, the extra
+write cost is strictly proportional to the volume of data written rather than to the
+number of transactions, and no amount of JBD2 batching can reduce this inherent
+$2\times$ factor.
+
+The commit interval column makes the underlying commit mechanism explicit.
+\texttt{ordered} and \texttt{writeback} show commit intervals of 4.0--4.8\,s across
+all block sizes, consistent with the kernel's 5\,second background commit timer
+firing with no other trigger. \texttt{journal} mode, by contrast, shows a commit
+interval of only 0.427--0.567\,s; roughly 20$\times$ more frequent. This is because
+each transaction in \texttt{journal} mode must accommodate both data and metadata
+blocks, and the journal's fixed maximum transaction capacity is reached long before the
+5\,second timer fires. Once the transaction fills its block allocation, JBD2 forces an
+immediate commit regardless of elapsed time, resulting in 622--646 commits over the course
+of the benchmark compared to only 11--26 for the other journaled modes.
+
+\subsubsection{Conclusion}
+
+The sequential write workload exposes a fundamental asymmetry in how the four journaling
+modes respond to the removal of the per-write durability constraint. \texttt{ordered}
+and \texttt{writeback} exploit JBD2 transaction batching to amortise their
+per-transaction journal overhead to negligible levels, achieving near-identical bandwidth
+to \texttt{nojournal} and a WAF of effectively $1.0000\times$ across all block sizes.
+\texttt{journal} mode is structurally unable to benefit from this batching: its
+$2\times$ data amplification is proportional to the volume of data written rather than
+to the number of transactions, resulting in a constant WAF of $2.004\times$, a commit
+interval 20$\times$ shorter than the background timer period, and a persistent
+throughput penalty regardless of block size or transaction depth. For
+workloads that do not require per-write durability, \texttt{journal} mode should
+therefore be avoided, as its throughput penalty is inherent to its data journaling
+policy and cannot be mitigated by tuning block size or commit interval.
+
+\subsection{Combined Workload}
+The two preceding workloads represented opposite extremes of kernel behaviour: one in which a commit is forced after every write, and one in which commit timing is delegated entirely to the kernel. This workload combines both a sync-heavy and a sequential-write benchmark running concurrently, allowing their interactions to be observed under realistic mixed-pressure conditions. The sync-heavy component issues 8 kB writes followed by an fsync, while the sequential-write component operates with a 1 MB block size. Unlike the earlier workloads, which were bounded by a fixed data volume, both components here run for a fixed duration of two minutes. The benchmark is executed across all four ext4 journaling modes to isolate the overhead attributable to each mode's journaling policy. Every configuration is repeated five times and the results are averaged to mitigate measurement variability.
+
+\begin{table}[H]
+\centering
+\caption{Combined Throughput and Average Latency for WAL and Sequential Workloads}
+\label{tab:combined}
+\renewcommand{\arraystretch}{1.1}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+\textbf{Workload} & \textbf{Mode}
+  & \textbf{IOPS}
+  & \textbf{BW (MB/s)}
+  & \textbf{Data (GB)}
+  & \textbf{Avg lat.\ (ms)}
+  & \textbf{Runtime (s)} \\
+\midrule
+\multirow{4}{*}{WAL}
+  & ordered   & $4 \pm 1$   & $0.03 \pm 0.01$ & $0.00 \pm 0.00$ & $252.97 \pm 79.97$  & $121.58 \pm 2.01$ \\
+  & journal   & $4 \pm 0$   & $0.03 \pm 0.00$ & $0.00 \pm 0.00$ & $228.39 \pm 18.54$  & $120.21 \pm 0.21$ \\
+  & writeback & $2 \pm 1$   & $0.02 \pm 0.01$ & $0.00 \pm 0.00$ & $493.88 \pm 254.09$ & $121.47 \pm 1.53$ \\
+  & nojournal & $8 \pm 5$   & $0.06 \pm 0.04$ & $0.01 \pm 0.00$ & $165.53 \pm 98.02$  & $121.25 \pm 1.06$ \\
+\midrule
+\multirow{4}{*}{SEQ}
+  & ordered   & $107 \pm 11$ & $106.74 \pm 11.07$ & $12.52 \pm 1.30$ & $8.83 \pm 0.59$   & $120.14 \pm 0.30$ \\
+  & journal   & $34 \pm 2$   & $34.29 \pm 2.12$   & $4.03 \pm 0.25$  & $29.25 \pm 1.69$  & $120.30 \pm 0.21$ \\
+  & writeback & $109 \pm 17$ & $108.61 \pm 16.58$ & $12.83 \pm 1.93$ & $9.08 \pm 1.68$   & $120.99 \pm 1.36$ \\
+  & nojournal & $96 \pm 13$  & $95.70 \pm 13.44$  & $11.33 \pm 1.43$ & $10.07 \pm 1.60$  & $121.48 \pm 3.29$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+\subsubsection{Throughput and Latency}
+Comparing Table~\ref{tab:combined} with Table~\ref{tab:throughput}, we observe a drastic degradation in performance under the sync-heavy (WAL) workload. The IOPS drops from the range of $\sim170$--$381$ (in Table~\ref{tab:throughput}) to just $2$--$8$, representing a reduction of over 95\%–99\% across all modes. Similarly, bandwidth collapses from up to $\sim16.8$ MB/s to below $0.06$ MB/s, which is a >99\% decrease, clearly indicating that the system becomes fsync-bound rather than throughput-bound. At the same time, average latency increases dramatically. For instance, in the ordered mode, latency rises from $\sim5.4$ ms to $\sim253$ ms, which is a $\sim46\times$ (or +4500\%) increase. Similar trends are observed across other modes.
+
+In contrast, comparing Table~\ref{tab:combined} with Table~\ref{tab:seq_throughput}, we observe that the sequential workload shows relatively stable performance characteristics, with only moderate variation. IOPS and bandwidth show a marginal increase of roughly 5\%–15\% in some modes (e.g., ordered and writeback), while average latency decreases slightly (around 5\%–20\%)
+
+The cause for this is that, the writeback and jounral commits that occur when an fsync is called for the sync-heavy workload performs the actions system wide. Since the seq-write workload is also running on the same system, its own data will also be writenback and jounraled. But fsync is a blocking call for the sync-heavy workload, meaning it cant progress before fsync returns, but since it now also has to move the huge amount of data written by the seq-write workload, it is being slowed down. This is also the reason why there is a slight improvement for seq-write in the combined workload, because its saves some time as the sync-heavy workload is also helping it.
+\bibliographystyle{plain}
+\bibliography{references}
+
+
+\end{document}
